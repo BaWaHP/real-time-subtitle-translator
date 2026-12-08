@@ -1,26 +1,28 @@
 """Read course materials locally and select passages for a classroom question."""
 from __future__ import annotations
 
-from collections import Counter, defaultdict
+import codecs
+import io
+from collections import Counter
 from concurrent.futures import CancelledError
-from dataclasses import dataclass
+import json
 import math
 from pathlib import Path
 import posixpath
 import re
+import sqlite3
 import stat
-from types import MappingProxyType
-from typing import Mapping
+import threading
 import unicodedata
+import weakref
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
 
 _FORMATS = {".pdf", ".docx", ".pptx", ".md", ".txt"}
-_FILE_LIMIT = 64 * 1024 * 1024
-_XML_LIMIT = 12 * 1024 * 1024
-_MAX_CHUNKS = 12_000
 _CHUNK_SIZE = 1000
+_READ_SIZE = 64 * 1024
+_SPACE = re.compile(r"\s+")
 _TOKEN_RE = re.compile(r"[a-z0-9]+|[\u3400-\u9fff]+")
 _REFERS_BACK = re.compile(r"\b(?:it|its|this|that|these|those|them|their|they|former|latter)\b"
                           r"|这个|那个|这些|那些|刚才|上述", re.IGNORECASE)
@@ -64,57 +66,106 @@ def _terms(text):
                     yield pair
 
 
-def _chunks(text):
-    text = " ".join(text.split())
-    start = 0
-    while len(text) - start > _CHUNK_SIZE:
-        high = start + _CHUNK_SIZE
-        low = start + _CHUNK_SIZE // 2
-        boundary = max(text.rfind(mark, low, high)
-                       for mark in (". ", "。", "! ", "? ", "；"))
-        if boundary < 0:
-            boundary = text.rfind(" ", low, high)
-        end = boundary + 1 if boundary >= 0 else high
-        yield text[start:end].strip()
-        start = end - 100
-    if start < len(text):
-        yield text[start:].strip()
+def _chunks(blocks):
+    """Make overlapping passages without breaking a word at an input-block boundary."""
+    pending = ""
+    space_due = False
+    for block in blocks:
+        normalized = _SPACE.sub(" ", block)
+        body = normalized.strip(" ")
+        if not body:
+            space_due = space_due or bool(block)
+            continue
+        if pending and (space_due or normalized.startswith(" ")):
+            pending += " "
+        pending += body
+        space_due = normalized.endswith(" ")
+        start = 0
+        while len(pending) - start > _CHUNK_SIZE:
+            high = start + _CHUNK_SIZE
+            low = start + _CHUNK_SIZE // 2
+            boundary = max(pending.rfind(mark, low, high)
+                           for mark in (". ", "。", "! ", "? ", "；"))
+            if boundary < 0:
+                boundary = pending.rfind(" ", low, high)
+            end = boundary + 1 if boundary >= 0 else high
+            yield pending[start:end].strip()
+            start = end - 100
+        pending = pending[start:]
+    if pending:
+        yield pending.strip()
 
 
 def _xml(archive, name):
-    if archive.getinfo(name).file_size > _XML_LIMIT:
-        raise ValueError("Oversized XML part")
-    return ET.fromstring(archive.read(name))
+    with archive.open(name) as stream:
+        return ET.parse(stream).getroot()
 
 
-def _office_text(root, ns):
-    paragraphs = []
-    for paragraph in root.iter(ns + "p"):
-        words = []
-        for node in paragraph.iter():
-            if node.tag == ns + "t":
-                words.append(node.text or "")
-            elif node.tag in {ns + "tab", ns + "br", ns + "cr"}:
-                words.append(" ")
-        if words:
-            paragraphs.append("".join(words))
-    return "\n".join(paragraphs)
+class _OfficeText:
+    """XMLParser target: collect visible text runs in the current read buffer."""
+
+    def __init__(self, ns):
+        self.text_tag = ns + "t"
+        self.space_tags = {ns + tag for tag in ("p", "tab", "br", "cr")}
+        self.in_text = False
+        self.parts = []
+
+    def start(self, tag, attrs):
+        if tag == self.text_tag:
+            self.in_text = True
+
+    def data(self, text):
+        if self.in_text:
+            self.parts.append(text)
+
+    def end(self, tag):
+        if tag == self.text_tag:
+            self.in_text = False
+        elif tag in self.space_tags:
+            self.parts.append(" ")
+
+
+def _office_blocks(archive, name, ns, cancel_event):
+    target = _OfficeText(ns)
+    parser = ET.XMLParser(target=target)
+    with archive.open(name) as stream:
+        while block := stream.read(_READ_SIZE):
+            _check(cancel_event)
+            parser.feed(block)
+            yield "".join(target.parts)
+            target.parts.clear()
+        parser.close()
+        yield "".join(target.parts)
+
+
+def _text_blocks(path, cancel_event):
+    with path.open("rb") as stream:
+        if stream.peek(3).startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+            encoding = "utf-16"
+        else:
+            # GB18030 files may start with many pages of ASCII before the
+            # first non-UTF-8 byte. Validate incrementally before publishing text.
+            encoding = "utf-8-sig"
+            decoder = codecs.getincrementaldecoder(encoding)()
+            try:
+                while block := stream.read(_READ_SIZE):
+                    _check(cancel_event)
+                    decoder.decode(block)
+                decoder.decode(b"", final=True)
+            except UnicodeDecodeError:
+                encoding = "gb18030"
+            stream.seek(0)
+        with io.TextIOWrapper(stream, encoding=encoding) as reader:
+            while block := reader.read(_READ_SIZE):
+                _check(cancel_event)
+                yield block
 
 
 def _sections(path, cancel_event):
     ext = path.suffix.lower()
     if ext in {".txt", ".md"}:
-        if path.stat().st_size > _XML_LIMIT:
-            raise ValueError("Oversized text file")
-        data = path.read_bytes()
-        if data.startswith((b"\xff\xfe", b"\xfe\xff")):
-            text = data.decode("utf-16")
-        else:
-            try:
-                text = data.decode("utf-8-sig")
-            except UnicodeDecodeError:
-                text = data.decode("gb18030")
-        yield "", text
+        for chunk in _chunks(_text_blocks(path, cancel_event)):
+            yield "", chunk
     elif ext == ".pdf":
         from pypdf import PdfReader
 
@@ -122,11 +173,13 @@ def _sections(path, cancel_event):
             reader = PdfReader(stream)
             for number, page in enumerate(reader.pages, 1):
                 _check(cancel_event)
-                yield f"第 {number} 页", page.extract_text() or ""
+                for chunk in _chunks((page.extract_text() or "",)):
+                    yield f"第 {number} 页", chunk
     else:
         with ZipFile(path) as archive:
             if ext == ".docx":
-                yield "", _office_text(_xml(archive, "word/document.xml"), _W)
+                for chunk in _chunks(_office_blocks(archive, "word/document.xml", _W, cancel_event)):
+                    yield "", chunk
                 return
             presentation = _xml(archive, "ppt/presentation.xml")
             rels = _xml(archive, "ppt/_rels/presentation.xml.rels")
@@ -136,7 +189,8 @@ def _sections(path, cancel_event):
                 _check(cancel_event)
                 target = targets[slide.attrib[_R + "id"]]
                 part = posixpath.normpath(posixpath.join("ppt", target)).lstrip("/")
-                yield f"幻灯片 {number}", _office_text(_xml(archive, part), _A)
+                for chunk in _chunks(_office_blocks(archive, part, _A, cancel_event)):
+                    yield f"幻灯片 {number}", chunk
 
 
 def _excluded(path, info):
@@ -147,20 +201,29 @@ def _excluded(path, info):
                              | stat.FILE_ATTRIBUTE_REPARSE_POINT)))
 
 
-@dataclass(frozen=True, slots=True)
-class _Passage:
-    source: str
-    text: str
-    length: int
-
-
-@dataclass(frozen=True, slots=True)
 class CourseMaterials:
-    _passages: tuple[_Passage, ...]
-    _postings: Mapping[str, tuple[tuple[int, int], ...]]
-    file_count: int
-    skipped_count: int
-    truncated: bool
+    """Searchable snapshot backed by a private, disk-based temporary database."""
+
+    def __init__(self):
+        self._db = sqlite3.connect("", check_same_thread=False)
+        self._lock = threading.Lock()
+        # SQLite removes its temporary file after the last snapshot reader releases it.
+        self._cleanup = weakref.finalize(self, self._db.close)
+        self._db.executescript("""
+            PRAGMA cache_size = -16384;
+            CREATE TABLE passage (source TEXT, content TEXT, length INTEGER);
+            CREATE TABLE hit (
+                term TEXT, passage_id INTEGER, frequency INTEGER,
+                PRIMARY KEY (term, passage_id)
+            ) WITHOUT ROWID;
+        """)
+        self.file_count = 0
+        self.skipped_count = 0
+        self.passage_count = 0
+
+    def close(self):
+        with self._lock:
+            self._cleanup()
 
     @classmethod
     def build(cls, folder: Path, cancel_event=None) -> CourseMaterials:
@@ -168,12 +231,17 @@ class CourseMaterials:
         _check(cancel_event)
         if not folder.is_dir() or _excluded(folder, folder.lstat()):
             raise NotADirectoryError(f"无法读取课程资料文件夹：{folder}")
-        passages = []
-        postings = defaultdict(list)
+        index = cls()
+        try:
+            index._read_folder(folder, cancel_event)
+            return index
+        except BaseException:
+            index.close()
+            raise
+
+    def _read_folder(self, folder, cancel_event):
         directories = [folder]
-        files = skipped = 0
-        truncated = False
-        while directories and not truncated:
+        while directories:
             _check(cancel_event)
             directory = directories.pop()
             try:
@@ -181,7 +249,7 @@ class CourseMaterials:
             except OSError:
                 if directory == folder:
                     raise
-                skipped += 1
+                self.skipped_count += 1
                 continue
             subdirs = []
             for path in entries:
@@ -195,86 +263,82 @@ class CourseMaterials:
                         continue
                     if not stat.S_ISREG(info.st_mode) or path.suffix.lower() not in _FORMATS:
                         continue
-                    if info.st_size > _FILE_LIMIT:
-                        skipped += 1
-                        continue
-                    prefix = path.relative_to(folder).as_posix()
-                    title = Counter(set(_terms(path.stem)))
-                    new_passages = []
-                    for location, section in _sections(path, cancel_event):
-                        for index, chunk in enumerate(_chunks(section), 1):
-                            _check(cancel_event)
-                            tokens = Counter(_terms(chunk))
-                            if not tokens:
-                                continue
-                            if len(new_passages) + len(passages) >= _MAX_CHUNKS:
-                                truncated = True
-                                break
-                            locator = location or f"文本段 {index}"
-                            passage = _Passage(f"{prefix} · {locator}", chunk, sum(tokens.values()))
-                            new_passages.append((passage, tokens + title))
-                        if truncated:
-                            break
-                except CancelledError:
+                    count = self._read_file(path, path.relative_to(folder).as_posix(), cancel_event)
+                except (CancelledError, sqlite3.Error, MemoryError):
                     raise
                 except Exception:
-                    # Parser failures are local to one source. Do not index a
-                    # broken file partially or prevent the remaining files loading.
-                    skipped += 1
+                    # A failed parser rolls back this source's transaction.
+                    self.skipped_count += 1
                     continue
-                if new_passages:
-                    files += 1
-                    for passage, counts in new_passages:
-                        n = len(passages)
-                        passages.append(passage)
-                        for term, count in counts.items():
-                            postings[term].append((n, min(count, 10)))
-                elif not truncated:
-                    skipped += 1
-                if truncated:
-                    break
+                if count:
+                    self.file_count += 1
+                    self.passage_count += count
+                else:
+                    self.skipped_count += 1
             directories.extend(reversed(subdirs))
-        return cls(tuple(passages), MappingProxyType({k: tuple(v) for k, v in postings.items()}),
-                   files, skipped, truncated)
+        _check(cancel_event)
+
+    def _read_file(self, path, prefix, cancel_event):
+        count = 0
+        title = Counter(set(_terms(path.stem)))
+        with self._db:
+            for number, (location, chunk) in enumerate(_sections(path, cancel_event), 1):
+                _check(cancel_event)
+                tokens = Counter(_terms(chunk))
+                if not tokens:
+                    continue
+                locator = location or f"文本段 {number}"
+                row = self._db.execute("INSERT INTO passage VALUES (?, ?, ?)",
+                                       (f"{prefix} · {locator}", chunk, sum(tokens.values())))
+                tokens.update(title)
+                self._db.executemany("INSERT INTO hit VALUES (?, ?, ?)",
+                                     ((term, row.lastrowid, min(freq, 10)) for term, freq in tokens.items()))
+                count += 1
+        return count
 
     def search(self, transcript: list[str]) -> list[dict[str, str]]:
         if not transcript:
             return []
         latest_terms = set(_terms(transcript[-1]))
-        if (latest_terms and latest_terms.isdisjoint(self._postings)
-                and not _REFERS_BACK.search(transcript[-1])):
-            # A new named topic with no match must not retrieve the previous topic.
-            return []
         weights = {}
-        direct = set()
-        for index, line in enumerate(reversed(transcript[-5:])):
+        for line, weight in zip(reversed(transcript[-5:]), (4, 1.4, 1, .7, .45)):
             for term in _terms(line):
-                if term not in self._postings:
-                    continue
-                if index == 0:
-                    direct.add(term)
-                weights.setdefault(term, (4, 1.4, 1, .7, .45)[index])
-        scores = Counter()
-        direct_hits = set()
-        for term, weight in weights.items():
-            hits = self._postings[term]
-            rarity = math.log1p((len(self._passages) - len(hits) + .5) / (len(hits) + .5))
-            for n, count in hits:
-                length = self._passages[n].length
-                scores[n] += weight * rarity * count / (count + 1.1 + .004 * length)
-                if term in direct:
-                    direct_hits.add(n)
-        candidates = [n for n in scores if not direct_hits or n in direct_hits]
-        candidates.sort(key=scores.__getitem__, reverse=True)
-        results = []
-        seen = set()
-        for n in candidates:
-            if scores[n] < scores[candidates[0]] * .40:
-                break
-            passage = self._passages[n]
-            if passage.text not in seen:
-                seen.add(passage.text)
-                results.append({"source": passage.source, "text": passage.text})
-                if len(results) == 3:
+                weights.setdefault(term, weight)
+        with self._lock:
+            matches = {}
+            for term, weight in weights.items():
+                freq = self._db.execute("SELECT count(*) FROM hit WHERE term = ?", (term,)).fetchone()[0]
+                if freq:
+                    rarity = math.log1p((self.passage_count - freq + .5) / (freq + .5))
+                    matches[term] = (weight * rarity, int(term in latest_terms))
+            direct = not latest_terms.isdisjoint(matches)
+            if not matches or (latest_terms and not direct and not _REFERS_BACK.search(transcript[-1])):
+                return []
+
+            # Rank on disk; read the full text only for the highest ranked IDs.
+            ranked = self._db.execute("""
+                SELECT h.passage_id,
+                       sum(json_extract(q.value, '$[0]') * h.frequency
+                           / (h.frequency + 1.1 + .004 * p.length)) AS score
+                FROM json_each(?) AS q
+                CROSS JOIN hit AS h ON h.term = q.key
+                JOIN passage AS p ON p.rowid = h.passage_id
+                GROUP BY h.passage_id
+                HAVING ? = 0 OR max(json_extract(q.value, '$[1]')) = 1
+                ORDER BY score DESC, h.passage_id
+            """, (json.dumps(matches, ensure_ascii=False), int(direct)))
+            results = []
+            seen = set()
+            best = 0
+            for passage_id, score in ranked:
+                best = max(best, score)
+                if score < best * .40:
                     break
-        return results
+                source, text = self._db.execute("SELECT source, content FROM passage WHERE rowid = ?",
+                                                (passage_id,)).fetchone()
+                if text not in seen:
+                    seen.add(text)
+                    results.append({"source": source, "text": text})
+                    if len(results) == 3:
+                        break
+            return results

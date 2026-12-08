@@ -67,12 +67,10 @@ class CourseLibrary(QObject):
             else:
                 with self._index_lock:
                     self._index = index
-                parts = [f"资料已就绪 · {index.file_count} 个文件" if index.file_count
+                parts = [f"资料已就绪 · {index.file_count} 个文件 · {index.passage_count:,} 个文本片段" if index.file_count
                          else "未找到可读取的课程文字。"]
                 if index.skipped_count:
                     parts.append(f"跳过 {index.skipped_count} 个文件")
-                if index.truncated:
-                    parts.append("部分资料超出容量，可缩小所选文件夹")
                 self.status.emit(" · ".join(parts))
         if not self.busy:
             self.idle.emit()

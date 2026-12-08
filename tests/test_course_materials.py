@@ -1,6 +1,6 @@
 from concurrent.futures import CancelledError
 import threading
-from zipfile import ZipFile
+from zipfile import ZIP_DEFLATED, ZipFile
 
 from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
@@ -50,7 +50,7 @@ def test_follows_office_order_and_objects_without_inventing_word_pages(tmp_path)
                        '</a:r></a:p></p:sld>')
     pdf_with_pages(folder / "Handout.pdf", ["break even", "An inflection point"])
     index = CourseMaterials.build(tmp_path)
-    assert (index.file_count, index.skipped_count, index.truncated) == (3, 0, False)
+    assert (index.file_count, index.skipped_count) == (3, 0)
     assert index.search(["What is the Kalman filter?"]) == [
         {"source": "Week 2/Lecture.pptx · 幻灯片 2", "text": "Kalman filter"}
     ]
@@ -60,7 +60,7 @@ def test_follows_office_order_and_objects_without_inventing_word_pages(tmp_path)
     assert index.search(["inflection"])[0]["source"] == "Week 2/Handout.pdf · 第 2 页"
 
 
-def test_folder_limits_hidden_corrupt_and_scanned_files(tmp_path):
+def test_folder_skips_hidden_corrupt_and_scanned_files(tmp_path):
     (tmp_path / "notes.md").write_text("unique glacier material", encoding="utf-8-sig")
     (tmp_path / ".private").mkdir()
     (tmp_path / ".private" / "unseen.md").write_text("unique unseen")
@@ -97,16 +97,94 @@ def test_chinese_text_and_bounded_results(tmp_path):
     assert all("蝴蝶效应" in item["text"] and len(item["text"]) <= 1000 for item in result)
 
 
-def test_total_limit_is_visible_and_folder_change_does_not_mix_results(tmp_path, monkeypatch):
-    monkeypatch.setattr("core.course_materials._MAX_CHUNKS", 1)
+def test_rebuilding_does_not_mix_results(tmp_path):
     (tmp_path / "a.md").write_text("glaciers")
     (tmp_path / "b.md").write_text("oceans")
     old = CourseMaterials.build(tmp_path)
-    assert old.file_count == 1 and old.truncated
+    assert old.file_count == 2
     (tmp_path / "a.md").unlink()
     fresh = CourseMaterials.build(tmp_path)
-    assert fresh.file_count == 1 and not fresh.truncated
+    assert fresh.file_count == 1
     assert old.search(["glaciers"]) and not fresh.search(["glaciers"])
+
+
+def test_large_text_and_final_file_survive_former_index_limits(tmp_path):
+    manual = tmp_path / "manual.md"
+    # Whitespace grows the file past 64 MiB without creating extra postings.
+    # Long words keep the >12,000-passage regression inexpensive to tokenize.
+    padding = b" " * (1024 * 1024)
+    content = (b"geoscience" * 20 + b" ") * 1024
+    with manual.open("wb") as output:
+        for _ in range(54):
+            output.write(padding)
+        for _ in range(75):
+            output.write(content)
+        output.write(b" basalt tailmarker")
+    assert manual.stat().st_size > 64 * 1024 * 1024
+    (tmp_path / "z-final.txt").write_text("zephyr sentinel", encoding="utf-8")
+
+    index = CourseMaterials.build(tmp_path)
+    assert (index.file_count, index.skipped_count) == (2, 0)
+    assert index.passage_count > 12_000
+    assert "basalt tailmarker" in index.search(["tailmarker"])[0]["text"]
+    assert index.search(["zephyr"])[0]["source"].startswith("z-final.txt")
+
+
+def test_large_office_xml_preserves_final_paragraph(tmp_path):
+    w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    with ZipFile(tmp_path / "outline.docx", "w", compression=ZIP_DEFLATED) as archive:
+        with archive.open("word/document.xml", "w") as xml:
+            xml.write(f'<w:document xmlns:w="{w}"><w:body>'.encode())
+            padding = b" " * (1024 * 1024)
+            for _ in range(13):
+                xml.write(padding)
+            xml.write(b"<w:p><w:r><w:t>terminal epidote</w:t></w:r></w:p></w:body></w:document>")
+    index = CourseMaterials.build(tmp_path)
+    assert (index.file_count, index.skipped_count) == (1, 0)
+    assert index.search(["epidote"])[0]["text"] == "terminal epidote"
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "gb18030"])
+def test_multibyte_text_survives_read_block_boundary(tmp_path, encoding):
+    text = "轨道倾角与轨道周期"
+    (tmp_path / "lecture.txt").write_bytes(b" " * 65535 + text.encode(encoding))
+    index = CourseMaterials.build(tmp_path)
+    assert index.search(["轨道倾角"])[0]["text"] == text
+
+
+def test_late_parse_error_rolls_back_only_the_damaged_file(tmp_path, monkeypatch):
+    from core import course_materials
+
+    (tmp_path / "a-broken.txt").write_text("invalidated fragment")
+    (tmp_path / "z-valid.txt").write_text("preserved fragment")
+    original = course_materials._sections
+
+    def fail_after_first_chunk(path, cancel_event):
+        yield from original(path, cancel_event)
+        if path.name == "a-broken.txt":
+            raise ValueError("malformed end of document")
+
+    monkeypatch.setattr(course_materials, "_sections", fail_after_first_chunk)
+    index = CourseMaterials.build(tmp_path)
+    assert (index.file_count, index.skipped_count, index.passage_count) == (1, 1, 1)
+    assert not index.search(["invalidated"])
+    assert index.search(["preserved"])[0]["source"].startswith("z-valid.txt")
+
+
+def test_cancel_while_indexing_one_file(tmp_path, monkeypatch):
+    from core import course_materials
+
+    (tmp_path / "long.txt").touch()
+    stop = threading.Event()
+
+    def cancel_between_chunks(path, cancel_event):
+        yield "", "first paragraph"
+        stop.set()
+        yield "", "last paragraph"
+
+    monkeypatch.setattr(course_materials, "_sections", cancel_between_chunks)
+    with pytest.raises(CancelledError):
+        CourseMaterials.build(tmp_path, stop)
 
 
 def test_cancel_no_folder_and_symlink(tmp_path):
