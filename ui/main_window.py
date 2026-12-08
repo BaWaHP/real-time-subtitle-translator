@@ -12,11 +12,12 @@ from urllib.parse import urlsplit
 from PySide6.QtCore import Qt, Signal, Slot, QUrl
 from PySide6.QtGui import QColor, QDesktopServices
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QColorDialog, QComboBox, QDoubleSpinBox, QFormLayout,
-    QFrame, QHBoxLayout, QLabel, QLayout, QMainWindow, QPlainTextEdit,
-    QPushButton, QScrollArea, QSlider, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
+    QApplication, QCheckBox, QColorDialog, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout,
+    QFrame, QHBoxLayout, QLabel, QLayout, QLineEdit, QMainWindow, QPlainTextEdit,
+    QPushButton, QScrollArea, QSizePolicy, QSlider, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
 )
 
+from .classroom_overlay import ClassroomHotkey, ClassroomOverlay
 from .subtitle_overlay import SubtitleOverlay, _value
 
 
@@ -39,7 +40,7 @@ QPushButton#primary:hover { background: #9cefd9; }
 QPushButton#primary:disabled { background: #284b45; color: #799b92; }
 QPushButton#login { background: #edf4fa; color: #182431; border-color: #edf4fa; font-weight: 600; }
 QPushButton#login:hover { background: #d2e2ef; }
-QComboBox, QSpinBox, QDoubleSpinBox, QPlainTextEdit { background: #101b28; border: 1px solid #3a4c60; border-radius: 5px; padding: 6px 8px; selection-background-color: #2c6b61; }
+QComboBox, QSpinBox, QDoubleSpinBox, QPlainTextEdit, QLineEdit { background: #101b28; border: 1px solid #3a4c60; border-radius: 5px; padding: 6px 8px; selection-background-color: #2c6b61; }
 QComboBox, QSpinBox, QDoubleSpinBox { min-height: 20px; }
 QComboBox:focus, QPlainTextEdit:focus { border-color: #6de3c5; }
 QComboBox:disabled { color: #64778b; border-color: #2b3a4b; }
@@ -75,6 +76,8 @@ class MainWindow(QMainWindow):
     refresh_devices_requested = Signal()
     refresh_video_sessions_requested = Signal()
     test_translation_requested = Signal(str)
+    classroom_answer_requested = Signal()
+    course_materials_requested = Signal(str)
     close_requested = Signal()
 
     def __init__(self, config: Any, auth: Any = None) -> None:
@@ -93,6 +96,9 @@ class MainWindow(QMainWindow):
         self._edge_token = ""
         self._video_sessions: dict[str, dict[str, Any]] = {}
         self.overlay = SubtitleOverlay(config.overlay)
+        self.classroom_overlay = ClassroomOverlay()
+        self._classroom_hotkey = ClassroomHotkey(self._request_classroom_answer)
+        self._hotkey_available: bool | None = None
         self.setWindowTitle("实时字幕翻译")
         self.setMinimumSize(760, 600)
         available = QApplication.primaryScreen().availableGeometry()
@@ -139,6 +145,28 @@ class MainWindow(QMainWindow):
             metrics.addLayout(group, 1)
         status_layout.addLayout(metrics)
         layout.addWidget(status_card)
+
+        self.classroom_controls = QWidget()
+        classroom_layout = QVBoxLayout(self.classroom_controls)
+        classroom_layout.setContentsMargins(0, 0, 0, 0)
+        classroom_layout.setSpacing(6)
+        row = self._row()
+        self.classroom_check = QCheckBox("课堂问答")
+        self.classroom_check.setChecked(bool(getattr(config, "classroom_enabled", False)))
+        self.classroom_auto_check = QCheckBox("检测到提问时自动回答")
+        self.classroom_auto_check.setChecked(bool(getattr(config, "classroom_auto", True)))
+        self.classroom_answer_button = QPushButton("回答刚才的问题（Ctrl+Alt+J）")
+        self.classroom_answer_button.clicked.connect(self._request_classroom_answer)
+        self.classroom_check.toggled.connect(self._classroom_options_changed)
+        self.classroom_auto_check.toggled.connect(self._classroom_options_changed)
+        row.addWidget(self.classroom_check)
+        row.addWidget(self.classroom_auto_check)
+        row.addStretch()
+        row.addWidget(self.classroom_answer_button)
+        classroom_layout.addLayout(row)
+        self.course_materials_controls = self._build_course_materials_controls()
+        classroom_layout.addWidget(self.course_materials_controls)
+        layout.addWidget(self.classroom_controls)
 
         actions = QHBoxLayout()
         self.start_button = QPushButton("Start")
@@ -518,6 +546,8 @@ class MainWindow(QMainWindow):
         self.config.translation_mode = self.translation_mode_combo.currentData() or "mock"
         self.config.translation_model = self.translation_model_combo.currentData() or ""
         self.config.source_mode = self.source_mode_combo.currentData() or "system"
+        self.config.classroom_enabled = self.classroom_check.isChecked()
+        self.config.classroom_auto = self.classroom_auto_check.isChecked()
         self.config.video_session_id = self.video_session_combo.currentData() or ""
         self.config.video_prefetch_seconds = self.video_prefetch_spin.value()
         self.config.video_audio_fallback = self.video_audio_check.isChecked()
@@ -553,6 +583,7 @@ class MainWindow(QMainWindow):
         self._paused = not self._paused
         self.pause_button.setText("恢复" if self._paused else "暂停")
         self.run_badge.setText("已暂停" if self._paused else "运行中")
+        self._update_classroom_controls()
         self.pause_requested.emit(self._paused)
 
     def _mode_changed(self, *_args) -> None:
@@ -562,7 +593,113 @@ class MainWindow(QMainWindow):
         self.translation_model_combo.setEnabled(is_real and not self._running and not self._busy)
         self.models_refresh_button.setEnabled(not self._running and not self._busy)
         self.config.translation_mode = self.translation_mode_combo.currentData() or "mock"
+        self._update_classroom_controls()
         self._persist()
+
+    def _classroom_options_changed(self) -> None:
+        self.config.classroom_enabled = self.classroom_check.isChecked()
+        self.config.classroom_auto = self.classroom_auto_check.isChecked()
+        self._update_classroom_controls()
+        self._persist()
+
+    def _build_course_materials_controls(self) -> QWidget:
+        controls = QWidget()
+        layout = QVBoxLayout(controls)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+        row = self._row()
+        row.addWidget(QLabel("课程资料"))
+        self.course_folder_path = QLineEdit()
+        self.course_folder_path.setReadOnly(True)
+        self.course_folder_path.setAccessibleName("课程资料文件夹")
+        self.course_folder_path.setPlaceholderText("可选，未选择时使用课堂转写")
+        folder = getattr(self.config, "course_materials_folder", "")
+        self.course_folder_path.setText(folder)
+        self.course_folder_path.setToolTip(folder)
+        row.addWidget(self.course_folder_path, 1)
+        self.course_folder_button = QPushButton("选择文件夹")
+        self.course_folder_button.setToolTip("选定后在本机读取课程文件。在线回答会使用与提问相关的资料片段。")
+        self.course_folder_button.clicked.connect(self._choose_course_folder)
+        self.course_refresh_button = QPushButton("重新准备")
+        self.course_refresh_button.setToolTip("在添加或修改课件后重新读取这个文件夹。")
+        self.course_refresh_button.clicked.connect(
+            lambda: self.course_materials_requested.emit(self.course_folder_path.text()))
+        self.course_clear_button = QPushButton("清除")
+        self.course_clear_button.setToolTip("取消使用此文件夹，保留原始文件。")
+        self.course_clear_button.clicked.connect(lambda: self._set_course_folder(""))
+        for button in (self.course_folder_button, self.course_refresh_button, self.course_clear_button):
+            row.addWidget(button)
+        layout.addLayout(row)
+        self.course_materials_status = self._label("", "muted")
+        self.course_materials_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.course_materials_status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.set_course_materials_status("等待准备课程资料…" if folder else
+                                        "资料在本机预读，在线回答时会发送与提问相关的片段。")
+        layout.addWidget(self.course_materials_status)
+        return controls
+
+    def _choose_course_folder(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "选择这门课的资料文件夹", self.course_folder_path.text())
+        if folder:
+            self._set_course_folder(str(Path(folder)))
+
+    def _set_course_folder(self, folder: str) -> None:
+        self.config.course_materials_folder = folder
+        self.course_folder_path.setText(folder)
+        self.course_folder_path.setToolTip(folder)
+        self._update_classroom_controls()
+        self._persist()
+        self.course_materials_requested.emit(folder)
+
+    @Slot(str)
+    def set_course_materials_status(self, text: str) -> None:
+        self.course_materials_status.setText(text)
+        self.course_materials_status.setToolTip(text)
+
+    def _update_classroom_controls(self) -> None:
+        system = self.source_mode_combo.currentData() == "system"
+        enabled = self.classroom_check.isChecked()
+        editable = not self._running and not self._busy
+        active = system and enabled and self._running and not self._paused and not self._closing
+        mock = self.translation_mode_combo.currentData() == "mock"
+        self.classroom_controls.setVisible(system)
+        self.classroom_check.setText("课堂问答（Mock 模式）" if mock else "课堂问答")
+        self.classroom_check.setToolTip(
+            "需要生成建议时，请切换到 ChatGPT 模式。" if mock else "将最近的英文转写交给所选模型，在独立小窗中显示题意和英文建议。"
+        )
+        self.classroom_check.setEnabled(editable)
+        self.classroom_auto_check.setEnabled(enabled and editable)
+        self.course_materials_controls.setVisible(enabled)
+        self.course_folder_button.setEnabled(system and enabled and editable)
+        has_folder = bool(self.course_folder_path.text())
+        self.course_refresh_button.setEnabled(self.course_folder_button.isEnabled() and has_folder)
+        self.course_clear_button.setEnabled(self.course_folder_button.isEnabled() and has_folder)
+        self.classroom_answer_button.setEnabled(active)
+        if active and self._hotkey_available is None:
+            self._hotkey_available = self._classroom_hotkey.register(self)
+        elif not active and self._hotkey_available is not None:
+            self._classroom_hotkey.unregister()
+            self._hotkey_available = None
+            self.classroom_overlay.clear()
+        key_hint = "快捷键不可用" if self._hotkey_available is False else "Ctrl+Alt+J"
+        self.classroom_answer_button.setText(f"回答刚才的问题（{key_hint}）")
+        self.classroom_answer_button.setToolTip(
+            "快捷键未能注册，仍可点击此按钮。" if self._hotkey_available is False
+            else "运行中即使会议窗口在前台，也可按 Ctrl+Alt+J 生成建议。"
+        )
+
+    def _request_classroom_answer(self) -> None:
+        if self.classroom_answer_button.isEnabled():
+            self.classroom_answer_requested.emit()
+
+    @Slot(str)
+    def show_classroom_answer(self, text: str) -> None:
+        if text and self.classroom_answer_button.isEnabled():
+            self.classroom_overlay.show_text(text, self.config.overlay.screen_index)
+
+    @Slot(str)
+    def show_classroom_status(self, text: str) -> None:
+        self.show_classroom_answer(self._redact(text))
 
     def _source_mode_changed(self, *_args) -> None:
         if self._building:
@@ -796,6 +933,7 @@ class MainWindow(QMainWindow):
         self.logout_button.setEnabled(editable and bool(self._account_id))
         self.translation_model_combo.setEnabled(editable and self.translation_mode_combo.currentData() == "chatgpt")
         self.edge_start_button.setEnabled(editable and self.video_session_combo.currentData() in self._video_sessions)
+        self._update_classroom_controls()
         self._update_source_status()
 
     @Slot(dict)
@@ -872,4 +1010,7 @@ class MainWindow(QMainWindow):
         self._collect_config()
         self.overlay.clear()
         self.overlay.close()
+        self._classroom_hotkey.unregister()
+        self.classroom_overlay.clear()
+        self.classroom_overlay.close()
         event.accept()

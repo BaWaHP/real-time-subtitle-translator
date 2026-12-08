@@ -41,6 +41,9 @@ class AppConfig:
     segment_queue_size: int = 3
     transcript_queue_size: int = 4
     overlay: OverlayConfig = field(default_factory=OverlayConfig)
+    classroom_enabled: bool = False
+    classroom_auto: bool = True
+    course_materials_folder: str = ""
 
     @classmethod
     def load(cls, path: Path | None = None) -> AppConfig:

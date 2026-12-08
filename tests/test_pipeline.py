@@ -145,6 +145,34 @@ def test_slow_translation_keeps_capture_bounded_and_stop_suppresses_results(fake
         pump_until(lambda: not pipeline.is_running)
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+def test_classroom_hears_asr_while_subtitle_translation_is_busy(fake_workers, enabled):
+    entered = threading.Event()
+
+    class SlowTranslator:
+        def translate(self, text, context, cancel_event):
+            entered.set()
+            cancel_event.wait(3)
+            return "字幕"
+
+    pipeline = Pipeline()
+    heard = []
+    pipeline.transcript_ready.connect(lambda generation, result: heard.append((generation, result)))
+    pipeline.start(AppConfig(classroom_enabled=enabled), SlowTranslator())
+    try:
+        pump_until(entered.is_set)
+        pump_until(lambda: len(fake_workers) >= 6 and (not enabled or len(heard) >= 3))
+        if enabled:
+            assert all(pipeline.accepts_generation(generation) for generation, _ in heard)
+            pipeline.pause()
+            assert not any(pipeline.accepts_generation(generation) for generation, _ in heard)
+        else:
+            assert not heard
+    finally:
+        pipeline.stop()
+        pump_until(lambda: not pipeline.is_running)
+
+
 def test_pause_discards_inflight_translation_then_resume_continues(fake_workers):
     began = threading.Event()
     release = threading.Event()

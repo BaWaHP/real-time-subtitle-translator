@@ -5,7 +5,7 @@ function Test-SubtitlePython {
     param([Parameter(Mandatory = $true)][string]$Python)
     if (-not (Test-Path -LiteralPath $Python -PathType Leaf)) { return $false }
     try {
-        & $Python -I -c 'import sys; assert sys.version_info[:2] == (3, 11); import PySide6.QtWidgets, faster_whisper, pyaudiowpatch, soxr, httpx, jwt, keyring, filelock, yt_dlp, imageio_ffmpeg' 2>$null | Out-Null
+        & $Python -I -c 'import sys; assert sys.version_info[:2] == (3, 11); import PySide6.QtWidgets, faster_whisper, pyaudiowpatch, soxr, httpx, jwt, keyring, filelock, yt_dlp, imageio_ffmpeg, pypdf' 2>$null | Out-Null
         return $LASTEXITCODE -eq 0
     } catch { return $false }
 }

@@ -24,7 +24,7 @@ def diagnostics() -> int:
     import ctypes.util
     import platform
     print(f"Python {platform.python_version()}, {platform.system()} {platform.machine()}")
-    for package in ("PySide6", "faster-whisper", "PyAudioWPatch", "onnxruntime", "soxr", "httpx", "PyJWT"):
+    for package in ("PySide6", "faster-whisper", "PyAudioWPatch", "onnxruntime", "soxr", "httpx", "PyJWT", "pypdf"):
         try:
             print(f"{package}: {importlib.metadata.version(package)}")
         except importlib.metadata.PackageNotFoundError:
@@ -47,6 +47,8 @@ def gui(args) -> int:
     from PySide6.QtWidgets import QApplication
     from audio.capture import list_loopback_devices
     from config import AppConfig
+    from core.classroom import ClassroomAnswers
+    from core.course_library import CourseLibrary
     from core.pipeline import Pipeline
     from core.subtitle_queue import SubtitleQueue
     from core.types import Subtitle
@@ -76,6 +78,8 @@ def gui(args) -> int:
             self.auth = ChatGPTAuth(on_status=self.status.emit)
             self.window = MainWindow(config, self.auth)
             self.pipeline = Pipeline(self)
+            self.classroom = ClassroomAnswers(self)
+            self.course_library = CourseLibrary(self)
             self.video_pipeline = VideoPipeline(self)
             self.edge_bridge = EdgeBridge()
             self._edge_bridge_ok = False
@@ -89,6 +93,15 @@ def gui(args) -> int:
             self.pipeline.metrics.connect(self.window.update_metrics)
             self.pipeline.running_changed.connect(self.running_changed)
             self.pipeline.subtitle.connect(self.queue_subtitle)
+            self.pipeline.transcript_ready.connect(self.on_transcript)
+            self.classroom.answer.connect(self.window.show_classroom_answer)
+            self.classroom.status.connect(self.window.show_classroom_status)
+            self.classroom.error.connect(self.window.show_classroom_status)
+            self.classroom.idle.connect(self.check_close)
+            self.window.classroom_answer_requested.connect(self.classroom.request_answer)
+            self.course_library.status.connect(self.window.set_course_materials_status)
+            self.course_library.idle.connect(self.check_close)
+            self.window.course_materials_requested.connect(self.course_library.prepare)
             self.video_pipeline.status.connect(self.window.set_status)
             self.video_pipeline.error.connect(self.window.show_error)
             self.video_pipeline.metrics.connect(self.window.update_metrics)
@@ -124,6 +137,8 @@ def gui(args) -> int:
             self.window.set_auth_status(self.auth.status())
             self.window.set_accounts(self.auth.accounts(), self.auth.active_account_id)
             if not args.smoke_gui:
+                if config.course_materials_folder:
+                    self.course_library.prepare(config.course_materials_folder)
                 self.background(list_loopback_devices, self.window.set_devices)
                 if self.auth.is_authenticated:
                     self.refresh_models()
@@ -263,10 +278,36 @@ def gui(args) -> int:
             if selected_config.source_mode == "edge":
                 self.video_pipeline.start(selected_config, translator, self.edge_bridge)
             else:
+                self.start_classroom(selected_config)
                 self.pipeline.start(selected_config, translator)
+
+        def start_classroom(self, selected_config):
+            if not selected_config.classroom_enabled:
+                return
+            model = selected_config.translation_model
+            use_mock = selected_config.translation_mode == "mock"
+
+            def answer_question(transcript, cancel_event):
+                # A separate client lets the normal subtitle stream keep translating.
+                client = MockTranslator() if use_mock else OpenAITranslator(self.auth, model)
+                try:
+                    matches = self.course_library.search(transcript)
+                    if matches:
+                        return client.answer_question(transcript, cancel_event=cancel_event, course_materials=matches)
+                    return client.answer_question(transcript, cancel_event=cancel_event)
+                finally:
+                    client.close()
+
+            self.classroom.start(answer_question, automatic=selected_config.classroom_auto)
+
+        @Slot(int, object)
+        def on_transcript(self, generation, transcript):
+            if self.pipeline.accepts_generation(generation):
+                self.classroom.add_transcript(transcript.text, transcript.ended_at)
 
         @Slot()
         def stop(self):
+            self.classroom.stop()
             self.pipeline.stop()
             self.video_pipeline.stop()
             self.queue.clear()
@@ -276,6 +317,11 @@ def gui(args) -> int:
         def pause(self, paused):
             pipeline = self.video_pipeline if config.source_mode == "edge" else self.pipeline
             (pipeline.pause if paused else pipeline.resume)()
+            if config.source_mode == "system":
+                if paused:
+                    self.classroom.stop()
+                else:
+                    self.start_classroom(config)
             self.queue.clear()
             self.window.overlay.clear()
 
@@ -285,6 +331,7 @@ def gui(args) -> int:
             if self._closing:
                 self.window.set_busy(True)
             if not self.any_running():
+                self.classroom.stop()
                 self.queue.clear()
                 self.window.overlay.clear()
             self.check_close()
@@ -308,6 +355,8 @@ def gui(args) -> int:
         @Slot()
         def shutdown(self):
             self.cancel.set()
+            self.course_library.close()
+            self.classroom.stop()
             self.pipeline.stop()
             self.video_pipeline.stop()
 
@@ -315,6 +364,8 @@ def gui(args) -> int:
         def request_close(self):
             self._closing = True
             self.cancel.set()
+            self.course_library.close()
+            self.classroom.stop()
             self.tick.stop()
             self.edge_tick.stop()
             self.queue.clear()
@@ -324,8 +375,10 @@ def gui(args) -> int:
             self.video_pipeline.stop()
             self.check_close()
 
+        @Slot()
         def check_close(self):
-            if self._closing and not self.any_running() and self._pending_tasks == 0:
+            if (self._closing and not self.any_running() and not self.classroom.busy
+                    and not self.course_library.busy and self._pending_tasks == 0):
                 self.edge_bridge.stop()
                 self.auth.close()
                 self.window.finish_close()

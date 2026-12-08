@@ -39,6 +39,7 @@ class Pipeline(QObject):
     status = Signal(str)
     error = Signal(str)
     subtitle = Signal(object)
+    transcript_ready = Signal(int, object)
     metrics = Signal(dict)
     running_changed = Signal(bool)
 
@@ -60,7 +61,10 @@ class Pipeline(QObject):
         return self._running
 
     def accepts(self, subtitle: Subtitle) -> bool:
-        return self._running and self._active(subtitle.generation)
+        return self.accepts_generation(subtitle.generation)
+
+    def accepts_generation(self, generation: int) -> bool:
+        return self._running and self._active(generation)
 
     def start(self, config: AppConfig, translator) -> None:
         with self._lock:
@@ -206,6 +210,8 @@ class Pipeline(QObject):
                 continue
             result = engine.transcribe(segment)
             if result and result.text.strip() and self._active(generation) and not self._stale(result):
+                if self.config.classroom_enabled:
+                    self.transcript_ready.emit(generation, result)
                 if put_latest(self.transcript_queue, (generation, result)):
                     self._counts["dropped"] += 1
 

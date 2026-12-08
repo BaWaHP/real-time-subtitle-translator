@@ -10,3 +10,4 @@ keyring>=25,<26
 filelock>=3.18,<4
 yt-dlp>=2026.1.1
 imageio-ffmpeg>=0.6,<1
+pypdf>=6,<8
